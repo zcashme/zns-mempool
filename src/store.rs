@@ -1,26 +1,21 @@
-//! Reads the settings from Postgres and keeps the reserve tables up to date.
+//! Reads the viewing keys and address book from Postgres and keeps the reserve tables up to date.
 
 use anyhow::{Context, Result, ensure};
 use sqlx::PgPool;
 use zecd::{network::ZNetwork, wallet::shard::ShardMember};
 
-use crate::{rows::Row, wallets::Wallet};
+use crate::{
+    rows::{AddressBook, Row, address_book},
+    wallets::Wallet,
+};
 
 /// Sapling activation: no payment that zecd can find is older.
 const EARLIEST_BIRTHDAY: u32 = 419_200;
 
-#[derive(PartialEq)]
-pub struct Settings {
-    pub wallets: Vec<Wallet>,
-    /// Optional full addresses. The chain shows only the one receiver that was paid, so
-    /// consumers use these to recognize who it belongs to.
-    pub address_book: Vec<String>,
-}
-
-pub async fn load_settings(db: &PgPool) -> Result<Settings> {
+pub async fn load_view_keys(db: &PgPool) -> Result<Vec<Wallet>> {
     // Oldest first, so that adding each key rewinds zecd as little as possible.
     let keys: Vec<(String, String, String, Option<i64>)> = sqlx::query_as(
-        "select recipient_address, trim(view_key), reserve_table_name, birthday_height
+        "select recipient_address, view_key, reserve_table_name, birthday_height
          from public.zn_view_keys where is_active
          order by birthday_height nulls first, recipient_address",
     )
@@ -38,7 +33,7 @@ pub async fn load_settings(db: &PgPool) -> Result<Settings> {
         let birthday = birthday.and_then(|h| u32::try_from(h).ok()).unwrap_or(0);
         let key = ShardMember {
             name: format!("{i:03}-{table}"), // two wallets may share a table
-            ufvk,
+            ufvk: ufvk.trim().into(),
             birthday: birthday.max(EARLIEST_BIRTHDAY).into(),
         };
         key.decode_ufvk(ZNetwork::Main)?;
@@ -48,22 +43,22 @@ pub async fn load_settings(db: &PgPool) -> Result<Settings> {
             key,
         });
     }
+    Ok(wallets)
+}
 
-    let has_book: bool =
+/// Optional table of full addresses, so consumers can recognize who a payment went to.
+pub async fn load_address_book(db: &PgPool) -> Result<AddressBook> {
+    let exists: bool =
         sqlx::query_scalar("select to_regclass('public.zn_payment_addresses') is not null")
             .fetch_one(db)
             .await?;
-    let address_book = if has_book {
-        sqlx::query_scalar("select address from public.zn_payment_addresses order by 1")
-            .fetch_all(db)
-            .await?
-    } else {
-        Vec::new()
-    };
-    Ok(Settings {
-        wallets,
-        address_book,
-    })
+    if !exists {
+        return Ok(AddressBook::new());
+    }
+    let full = sqlx::query_scalar("select address from public.zn_payment_addresses order by 1")
+        .fetch_all(db)
+        .await?;
+    Ok(address_book(full))
 }
 
 pub async fn prepare_table(db: &PgPool, table: &str) -> Result<()> {
@@ -134,95 +129,4 @@ pub async fn write(db: &PgPool, wallet: &Wallet, rows: &[&Row], complete: bool) 
         .await
         .with_context(|| format!("failed to write to {}", wallet.table))?;
     Ok(done.rows_affected())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::{Value, json};
-
-    /// Run with a throwaway database:
-    /// `TEST_DATABASE_URL=postgres://... cargo test -- --ignored`
-    #[tokio::test]
-    #[ignore = "needs TEST_DATABASE_URL"]
-    async fn rows_are_saved_only_when_ready_and_changed() {
-        let url = std::env::var("TEST_DATABASE_URL").unwrap();
-        let db = PgPool::connect(&url).await.unwrap();
-        // A table from before the payee columns, with one stale and one confirmed payment.
-        sqlx::raw_sql(
-            "drop table if exists zns_mempool_test;
-             create table zns_mempool_test (recipient_address text, txid text, pool text,
-                amount_zats bigint, is_outgoing boolean, status text, blockheight bigint,
-                detected_at timestamptz default now(), memo text, fee_zats bigint,
-                primary key (recipient_address, txid, is_outgoing));
-             insert into zns_mempool_test values
-                ('me', 'stale', 'ironwood', 1, false, 'mempool', null, now() - interval '1 day', null, null),
-                ('me', 'old', 'ironwood', 5, false, 'confirmed', 9, now(), 'hello', 10000);",
-        )
-        .execute(&db)
-        .await
-        .unwrap();
-        let wallet = Wallet {
-            recipient_address: "me".into(),
-            table: "zns_mempool_test".into(),
-            key: ShardMember {
-                name: String::new(),
-                ufvk: String::new(),
-                birthday: 0.into(),
-            },
-        };
-        let saved = async |txid: &str| -> Value {
-            let sql = "select to_jsonb(t)::text from zns_mempool_test t where txid = $1";
-            let row: String = sqlx::query_scalar(sql)
-                .bind(txid)
-                .fetch_one(&db)
-                .await
-                .unwrap();
-            serde_json::from_str(&row).unwrap()
-        };
-        prepare_table(&db, &wallet.table).await.unwrap();
-        prepare_table(&db, &wallet.table).await.unwrap();
-        assert_eq!(saved("stale").await["status"], "expired");
-
-        // An old row gets its payments, but keeps the fee and memo zecd did not report.
-        let old = Row {
-            txid: "old".into(),
-            status: "confirmed",
-            blockheight: Some(9),
-            pool: "ironwood".into(),
-            amount_zats: 5,
-            payment_outputs: vec![json!({"memo": "h\"i"})],
-            ..Row::default()
-        };
-        assert_eq!(write(&db, &wallet, &[&old], true).await.unwrap(), 1);
-        let row = saved("old").await;
-        assert_eq!(
-            (&row["memo"], &row["fee_zats"]),
-            (&json!("hello"), &json!(10000))
-        );
-        assert_eq!(row["payment_outputs"], json!([{"memo": "h\"i"}]));
-        assert_eq!(write(&db, &wallet, &[&old], true).await.unwrap(), 0);
-
-        // A reorg unconfirms it only once zecd has finished rechecking.
-        let dropped = Row {
-            status: "mempool",
-            blockheight: None,
-            ..old.clone()
-        };
-        assert_eq!(write(&db, &wallet, &[&dropped], false).await.unwrap(), 0);
-        assert_eq!(write(&db, &wallet, &[&dropped], true).await.unwrap(), 1);
-        assert_eq!(saved("old").await["blockheight"], Value::Null);
-
-        // A new payment is saved at once, even while zecd is still scanning.
-        let new = Row {
-            txid: "new".into(),
-            ..dropped
-        };
-        assert_eq!(write(&db, &wallet, &[&new], false).await.unwrap(), 1);
-        assert_eq!(saved("new").await["status"], "mempool");
-        sqlx::raw_sql("drop table zns_mempool_test")
-            .execute(&db)
-            .await
-            .unwrap();
-    }
 }

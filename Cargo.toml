@@ -19,7 +19,3 @@ uuid = "1"
 zcash_protocol = "=0.12.1"
 # Finds and decrypts the payments. Pinned: its [fleet] settings may change in a patch release.
 zecd = { version = "=0.11.0", default-features = false }
-
-[dev-dependencies]
-zcash_keys = { version = "=0.18.1", default-features = false, features = ["std", "sapling", "orchard", "transparent-inputs"] }
-zip32 = "0.3"
