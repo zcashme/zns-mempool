@@ -27,9 +27,13 @@ primary key)` address book. The scanner decodes these with `zcash_keys` and adds
 receiver in that payment's pool. Matching must use exact amount plus recovered
 receiver or one of these verified aliases, never amount or memo alone.
 
-Deploy the updated scanner and set `RESCAN_FROM_HEIGHT` to the earliest affected
-block (for the buildathon wallet, `3732719`). Startup upserts historical rows
-without deleting transaction history. Remove the override after the rescan.
+Deploy the updated scanner. Startup automatically finds confirmed rows whose
+`payment_outputs` is still NULL and resumes from the earliest affected block,
+even outside the normal 100-block reorg window. An enriched empty array is valid
+and does not trigger backfill. Startup logs `payment_output_schema=1` and announces
+the automatic historical rescan. Historical rows are upserted without deletion.
+`RESCAN_FROM_HEIGHT` remains an optional override for a wider manual rescan;
+remove that override after use.
 Adding columns alone does not backfill old records; do not infer destinations
 or memos from prize amounts.
 
