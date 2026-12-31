@@ -227,6 +227,32 @@ fn same_receiver(payee: &Address, candidate: &Address, pool: &str) -> bool {
     }
 }
 
+pub async fn expire_mempool(db: &PgPool, expiry_seconds: i64) -> Result<u64> {
+    let mut total = 0u64;
+    let reserve_table_names =
+        sqlx::query_scalar!("select distinct reserve_table_name from public.zn_view_keys")
+            .fetch_all(db)
+            .await
+            .context("failed to load reserve tables for mempool expiry")?;
+
+    for name in reserve_table_names {
+        let result = sqlx::query(&format!(
+            "update public.{name}
+             set status = '{}'
+             where status = '{}'
+               and detected_at < now() - make_interval(secs => $1)",
+            Status::Expired.as_str(),
+            Status::Mempool.as_str(),
+        ))
+        .bind(expiry_seconds)
+        .execute(db)
+        .await
+        .with_context(|| format!("failed to expire mempool in {name}"))?;
+        total += result.rows_affected();
+    }
+    Ok(total)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -260,30 +286,4 @@ mod tests {
         }
         assert!(!same_receiver(&receiver, &full, "sapling"));
     }
-}
-
-pub async fn expire_mempool(db: &PgPool, expiry_seconds: i64) -> Result<u64> {
-    let mut total = 0u64;
-    let reserve_table_names =
-        sqlx::query_scalar!("select distinct reserve_table_name from public.zn_view_keys")
-            .fetch_all(db)
-            .await
-            .context("failed to load reserve tables for mempool expiry")?;
-
-    for name in reserve_table_names {
-        let result = sqlx::query(&format!(
-            "update public.{name}
-             set status = '{}'
-             where status = '{}'
-               and detected_at < now() - make_interval(secs => $1)",
-            Status::Expired.as_str(),
-            Status::Mempool.as_str(),
-        ))
-        .bind(expiry_seconds)
-        .execute(db)
-        .await
-        .with_context(|| format!("failed to expire mempool in {name}"))?;
-        total += result.rows_affected();
-    }
-    Ok(total)
 }
