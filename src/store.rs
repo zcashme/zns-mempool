@@ -109,6 +109,21 @@ pub async fn max_confirmed_height(db: &PgPool, reserve_table_name: &str) -> Resu
     Ok(max_height)
 }
 
+/// A deployment must revisit old summary rows even when they are outside the
+/// normal 100-block reorg window. NULL means never enriched; [] is valid when
+/// the transaction only contains change for this wallet.
+pub async fn earliest_unenriched_height(db: &PgPool, wallet: &Wallet) -> Result<Option<i64>> {
+    sqlx::query_scalar(&format!(
+        "select min(blockheight) from public.{} where recipient_address=$1
+         and status='confirmed' and blockheight>=0 and payment_outputs is null",
+        wallet.reserve_table_name
+    ))
+    .bind(&wallet.recipient_address)
+    .fetch_one(db)
+    .await
+    .context("failed to find historical outputs needing enrichment")
+}
+
 pub async fn write_outputs(db: &PgPool, outputs: &[DetectedOutput]) -> Result<()> {
     if outputs.is_empty() {
         return Ok(());
