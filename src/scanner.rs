@@ -2,11 +2,11 @@ use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 
 use anyhow::{Context, Result};
-use zcash_keys::keys::UnifiedFullViewingKey;
+use zcash_keys::{address::Address, keys::UnifiedFullViewingKey};
 use zcash_primitives::{block::Block, transaction::Transaction};
 use zcash_protocol::{
     consensus::{BranchId, MainNetwork},
-    memo::MemoBytes,
+    memo::{Memo, MemoBytes},
 };
 use zcash_transparent::keys::IncomingViewingKey;
 
@@ -34,6 +34,10 @@ impl Status {
 #[derive(Clone, Debug)]
 pub struct DetectedOutput {
     pub recipient_address: String,
+    pub payee_address: Option<String>,
+    pub output_index: usize,
+    /// Individual non-change payments retained even when the summary is aggregated.
+    pub payment_outputs: Vec<serde_json::Value>,
     pub txid: String,
     pub pool: String,
     pub amount_zats: i64,
@@ -168,10 +172,45 @@ fn aggregate_outputs(outputs: Vec<DetectedOutput>) -> Vec<DetectedOutput> {
             v
         };
         let pool = pools.join("+");
-        let memo = group.iter().find_map(|o| o.memo.clone());
+        // Change memos (including empty MemoBytes) must never mask payment memos.
+        let memo = group.iter().filter(|o| !o.is_change).find_map(|o| {
+            o.memo
+                .as_ref()
+                .filter(|m| matches!(Memo::try_from(*m), Ok(Memo::Text(_))))
+                .cloned()
+        });
+        let payment_outputs: Vec<_> = group
+            .iter()
+            .filter(|o| !o.is_change)
+            .map(|o| {
+                serde_json::json!({
+                    "pool": o.pool,
+                    "output_index": o.output_index,
+                    "payee_address": o.payee_address,
+                    "amount_zats": o.amount_zats,
+                    "memo": o.memo.as_ref().and_then(text_memo),
+                    "memo_hex": o.memo.as_ref().map(|m| hex::encode(m.as_array())),
+                })
+            })
+            .collect();
+        let mut payees: Vec<_> = group
+            .iter()
+            .filter(|o| !o.is_change)
+            .filter_map(|o| o.payee_address.clone())
+            .collect();
+        payees.sort();
+        payees.dedup();
+        let payee_address = if payees.len() == 1 {
+            payees.pop()
+        } else {
+            None
+        };
         let first = group.into_iter().next().unwrap();
         result.push(DetectedOutput {
             recipient_address: first.recipient_address,
+            payee_address,
+            output_index: first.output_index,
+            payment_outputs,
             txid: first.txid,
             pool,
             amount_zats,
@@ -217,12 +256,17 @@ fn scan_transparent_outputs(
     }
 
     let mut found = Vec::new();
-    for tx_out in bundle.vout.iter() {
+    for (output_index, tx_out) in bundle.vout.iter().enumerate() {
         let script = &tx_out.script_pubkey().0.0;
         for (recipient_address, our_script) in t_index {
             if script.as_slice() == our_script.as_slice() {
                 found.push(DetectedOutput {
                     recipient_address: recipient_address.clone(),
+                    payee_address: tx_out
+                        .recipient_address()
+                        .map(|a| Address::Transparent(a).encode(&MainNetwork)),
+                    output_index,
+                    payment_outputs: Vec::new(),
                     txid: txid.to_owned(),
                     pool: "transparent".to_string(),
                     amount_zats: tx_out.value().into_u64() as i64,
@@ -248,6 +292,9 @@ fn shielded_to_detected_output(
 ) -> DetectedOutput {
     DetectedOutput {
         recipient_address: output.recipient_address,
+        payee_address: Some(output.payee_address),
+        output_index: output.output_index,
+        payment_outputs: Vec::new(),
         txid: txid.to_owned(),
         pool: output.pool.to_string(),
         amount_zats: output.amount_zats as i64,
@@ -257,6 +304,13 @@ fn shielded_to_detected_output(
         memo: Some(output.memo),
         status,
         blockheight,
+    }
+}
+
+pub fn text_memo(memo: &MemoBytes) -> Option<String> {
+    match Memo::try_from(memo).ok()? {
+        Memo::Text(text) => Some(text.to_string()),
+        _ => None,
     }
 }
 
@@ -312,6 +366,92 @@ mod tests {
     use zip32::AccountId;
 
     const NU7_HEIGHT: u32 = 3_543_405;
+
+    fn fixture(index: usize, change: bool, memo: MemoBytes, address: &str) -> DetectedOutput {
+        DetectedOutput {
+            recipient_address: "watched-wallet".into(),
+            payee_address: Some(address.into()),
+            output_index: index,
+            payment_outputs: Vec::new(),
+            txid: "test-tx".into(),
+            pool: "ironwood".into(),
+            amount_zats: if change { 900 } else { 100 },
+            is_outgoing: true,
+            is_change: change,
+            fee_zats: 2000,
+            memo: Some(memo),
+            status: Status::Confirmed,
+            blockheight: Some(1),
+        }
+    }
+
+    #[test]
+    fn change_cannot_hide_payment_memo_in_either_output_order() {
+        let memo = MemoBytes::from_bytes(b"Congratulations! Prize payment.").unwrap();
+        for reverse in [false, true] {
+            let mut outputs = vec![
+                fixture(0, true, MemoBytes::empty(), "change"),
+                fixture(1, false, memo.clone(), "payee"),
+            ];
+            if reverse {
+                outputs.reverse();
+            }
+            let summary = aggregate_outputs(outputs).pop().unwrap();
+            assert_eq!(summary.amount_zats, 100);
+            assert_eq!(summary.payee_address.as_deref(), Some("payee"));
+            assert_eq!(
+                summary.memo.as_ref().and_then(text_memo).as_deref(),
+                Some("Congratulations! Prize payment.")
+            );
+            assert_eq!(summary.payment_outputs.len(), 1);
+            assert_eq!(summary.payment_outputs[0]["output_index"], 1);
+            assert_eq!(
+                summary.payment_outputs[0]["memo_hex"],
+                hex::encode(memo.as_array())
+            );
+        }
+    }
+
+    #[test]
+    fn preserves_each_payee_amount_and_memo_for_multi_payment_transactions() {
+        let summary = aggregate_outputs(vec![
+            fixture(
+                0,
+                false,
+                MemoBytes::from_bytes(b"first payment").unwrap(),
+                "first",
+            ),
+            fixture(
+                1,
+                false,
+                MemoBytes::from_bytes(b"second payment").unwrap(),
+                "second",
+            ),
+            fixture(2, true, MemoBytes::empty(), "change"),
+        ])
+        .pop()
+        .unwrap();
+        assert_eq!(summary.amount_zats, 200);
+        assert_eq!(summary.payee_address, None);
+        assert_eq!(summary.payment_outputs.len(), 2);
+        assert_eq!(summary.payment_outputs[0]["memo"], "first payment");
+        assert_eq!(summary.payment_outputs[1]["memo"], "second payment");
+        assert_eq!(summary.payment_outputs[1]["amount_zats"], 100);
+    }
+
+    #[test]
+    fn non_text_payment_memo_is_preserved_losslessly() {
+        let memo = MemoBytes::from_bytes(&[0xff, 1, 2, 3]).unwrap();
+        let summary = aggregate_outputs(vec![fixture(0, false, memo.clone(), "payee")])
+            .pop()
+            .unwrap();
+        assert_eq!(summary.memo, None);
+        assert_eq!(summary.payment_outputs[0]["memo"], serde_json::Value::Null);
+        assert_eq!(
+            summary.payment_outputs[0]["memo_hex"],
+            hex::encode(memo.as_array())
+        );
+    }
 
     #[test]
     fn mainnet_nu7_activation() {

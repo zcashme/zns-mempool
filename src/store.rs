@@ -2,8 +2,9 @@ use std::collections::HashMap;
 
 use anyhow::{Context, Result};
 use sqlx::PgPool;
+use zcash_keys::address::Address;
 use zcash_keys::keys::UnifiedFullViewingKey;
-use zcash_protocol::{consensus::MainNetwork, memo::Memo};
+use zcash_protocol::consensus::MainNetwork;
 
 use crate::{decrypt::Wallet, scanner::DetectedOutput, scanner::Status};
 
@@ -31,6 +32,15 @@ pub async fn ensure_table_exists(db: &PgPool, reserve_table_name: &str) -> Resul
             fee_zats bigint DEFAULT 0,
             PRIMARY KEY (recipient_address, txid, is_outgoing)
         )"#,
+        tbl = reserve_table_name,
+    ))
+    .execute(db)
+    .await?;
+
+    sqlx::query(&format!(
+        r#"ALTER TABLE public."{tbl}"
+            ADD COLUMN IF NOT EXISTS payee_address text,
+            ADD COLUMN IF NOT EXISTS payment_outputs jsonb"#,
         tbl = reserve_table_name,
     ))
     .execute(db)
@@ -121,6 +131,24 @@ pub async fn write_outputs(db: &PgPool, outputs: &[DetectedOutput]) -> Result<()
     .map(|row| (row.recipient_address, row.reserve_table_name))
     .collect();
 
+    // Optional address book lets consumers recognize a full Unified Address from
+    // its on-chain receiver. The other receivers cannot be recovered from a note.
+    let has_address_book: bool =
+        sqlx::query_scalar("select to_regclass('public.zn_payment_addresses') is not null")
+            .fetch_one(db)
+            .await?;
+    let addresses: Vec<String> = if has_address_book {
+        sqlx::query_scalar("select address from public.zn_payment_addresses")
+            .fetch_all(db)
+            .await?
+    } else {
+        Vec::new()
+    };
+    let addresses: Vec<_> = addresses
+        .into_iter()
+        .filter_map(|s| Address::decode(&MainNetwork, &s).map(|a| (s, a)))
+        .collect();
+
     for output in outputs {
         let reserve_table_name = routes.get(&output.recipient_address).context(format!(
             "no reserve table configured for {}",
@@ -129,8 +157,9 @@ pub async fn write_outputs(db: &PgPool, outputs: &[DetectedOutput]) -> Result<()
         let sql = format!(
             "insert into public.{tbl} (
                 recipient_address, txid, pool, amount_zats,
-                is_outgoing, status, blockheight, detected_at, memo, fee_zats
-             ) values ($1, $2, $3, $4, $5, $6, $7, now(), $8, $9)
+                is_outgoing, status, blockheight, detected_at, memo, fee_zats,
+                payee_address, payment_outputs
+             ) values ($1, $2, $3, $4, $5, $6, $7, now(), $8, $9, $10, $11::text::jsonb)
              on conflict (recipient_address, txid, is_outgoing) do update
              set status = case
                     when excluded.status = 'confirmed' then 'confirmed'
@@ -139,18 +168,30 @@ pub async fn write_outputs(db: &PgPool, outputs: &[DetectedOutput]) -> Result<()
                  pool = excluded.pool,
                  amount_zats = excluded.amount_zats,
                  blockheight = coalesce(excluded.blockheight, {tbl}.blockheight),
-                 memo = coalesce({tbl}.memo, excluded.memo),
+                 memo = coalesce(excluded.memo, {tbl}.memo),
+                 payee_address = excluded.payee_address,
+                 payment_outputs = excluded.payment_outputs,
                  fee_zats = excluded.fee_zats",
             tbl = reserve_table_name,
         );
-        let memo: Option<String> = output
-            .memo
-            .as_ref()
-            .and_then(|memo| Memo::try_from(memo).ok())
-            .and_then(|memo| match memo {
-                Memo::Text(text) => Some(text.replace('\0', "")),
-                _ => None,
-            });
+        let memo = output.memo.as_ref().and_then(crate::scanner::text_memo);
+        let mut payment_outputs = output.payment_outputs.clone();
+        for payment in &mut payment_outputs {
+            let aliases: Vec<_> = payment["payee_address"]
+                .as_str()
+                .and_then(|s| Address::decode(&MainNetwork, s))
+                .map(|payee| {
+                    addresses
+                        .iter()
+                        .filter(|(_, a)| {
+                            same_receiver(&payee, a, payment["pool"].as_str().unwrap_or(""))
+                        })
+                        .map(|(s, _)| s.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            payment["payee_aliases"] = serde_json::json!(aliases);
+        }
 
         sqlx::query(&sql)
             .bind(&output.recipient_address)
@@ -162,11 +203,28 @@ pub async fn write_outputs(db: &PgPool, outputs: &[DetectedOutput]) -> Result<()
             .bind(output.blockheight)
             .bind(memo)
             .bind(output.fee_zats)
+            .bind(&output.payee_address)
+            .bind(serde_json::to_string(&payment_outputs)?)
             .execute(db)
             .await
             .with_context(|| format!("failed to write output {} {}", output.txid, output.pool))?;
     }
     Ok(())
+}
+
+/// Compare only the receiver actually used by this payment, using the official
+/// address decoder. Matching labels, wallet identities, amounts or memos is unsafe.
+fn same_receiver(payee: &Address, candidate: &Address, pool: &str) -> bool {
+    match (pool, payee, candidate) {
+        ("orchard" | "ironwood", Address::Unified(a), Address::Unified(b)) => {
+            a.orchard().is_some() && a.orchard() == b.orchard()
+        }
+        ("sapling", Address::Sapling(a), Address::Sapling(b)) => a == b,
+        ("sapling", Address::Sapling(a), Address::Unified(b)) => b.sapling() == Some(a.as_ref()),
+        ("transparent", Address::Transparent(a), Address::Transparent(b)) => a == b,
+        ("transparent", Address::Transparent(a), Address::Unified(b)) => b.transparent() == Some(a),
+        _ => false,
+    }
 }
 
 pub async fn expire_mempool(db: &PgPool, expiry_seconds: i64) -> Result<u64> {
@@ -193,4 +251,39 @@ pub async fn expire_mempool(db: &PgPool, expiry_seconds: i64) -> Result<u64> {
         total += result.rows_affected();
     }
     Ok(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zcash_keys::{
+        address::UnifiedAddress,
+        keys::{UnifiedAddressRequest, UnifiedSpendingKey},
+    };
+    use zip32::AccountId;
+
+    #[test]
+    fn matches_receiver_in_full_unified_address_and_rejects_other_wallets() {
+        let make = |seed| {
+            UnifiedSpendingKey::from_seed(&MainNetwork, &[seed; 32], AccountId::ZERO)
+                .unwrap()
+                .to_unified_full_viewing_key()
+                .default_address(UnifiedAddressRequest::AllAvailableKeys)
+                .unwrap()
+                .0
+        };
+        let full = make(42);
+        let other = Address::from(make(43));
+        let receiver = Address::from(
+            UnifiedAddress::from_receivers(full.orchard().cloned(), None, None, None, None)
+                .unwrap(),
+        );
+        let full = Address::from(full);
+        assert_ne!(receiver.encode(&MainNetwork), full.encode(&MainNetwork));
+        for pool in ["orchard", "ironwood"] {
+            assert!(same_receiver(&receiver, &full, pool));
+            assert!(!same_receiver(&receiver, &other, pool));
+        }
+        assert!(!same_receiver(&receiver, &full, "sapling"));
+    }
 }

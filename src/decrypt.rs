@@ -8,7 +8,10 @@ use sapling_crypto::{
     keys::{OutgoingViewingKey as SaplingOvk, PreparedIncomingViewingKey as PreparedSaplingIvk},
     note_encryption::{SaplingDomain, Zip212Enforcement},
 };
-use zcash_keys::keys::UnifiedFullViewingKey;
+use zcash_keys::{
+    address::{Address, UnifiedAddress},
+    keys::UnifiedFullViewingKey,
+};
 use zcash_note_encryption::{try_note_decryption, try_output_recovery_with_ovk};
 use zcash_primitives::transaction::Transaction;
 use zcash_protocol::{consensus::MainNetwork, memo::MemoBytes, value::ZatBalance};
@@ -18,6 +21,10 @@ use zip32::Scope;
 #[derive(Clone, Debug)]
 pub struct DecryptedShieldedOutput {
     pub recipient_address: String,
+    /// Canonical encoding of the receiver recovered from this output, not the
+    /// watched wallet identity or the sender's original multi-receiver UA.
+    pub payee_address: String,
+    pub output_index: usize,
     pub pool: &'static str,
     pub amount_zats: u64,
     pub is_outgoing: bool,
@@ -79,12 +86,16 @@ fn decrypt_sapling(
     let domain = SaplingDomain::new(zip212);
     let keys = sapling_keys(view_keys);
 
-    for output in bundle.shielded_outputs().iter() {
+    for (output_index, output) in bundle.shielded_outputs().iter().enumerate() {
         for key in &keys {
             // External IVK → incoming payment
-            if let Some((note, _, memo)) = try_note_decryption(&domain, &key.ivk_external, output) {
+            if let Some((note, payee, memo)) =
+                try_note_decryption(&domain, &key.ivk_external, output)
+            {
                 found.push(DecryptedShieldedOutput {
                     recipient_address: key.recipient_address.clone(),
+                    payee_address: Address::from(payee).encode(&MainNetwork),
+                    output_index,
                     pool: "sapling",
                     amount_zats: note.value().inner(),
                     is_outgoing: false,
@@ -95,9 +106,13 @@ fn decrypt_sapling(
                 continue;
             }
             // Internal IVK → change (stays in wallet, not sent out)
-            if let Some((note, _, memo)) = try_note_decryption(&domain, &key.ivk_internal, output) {
+            if let Some((note, payee, memo)) =
+                try_note_decryption(&domain, &key.ivk_internal, output)
+            {
                 found.push(DecryptedShieldedOutput {
                     recipient_address: key.recipient_address.clone(),
+                    payee_address: Address::from(payee).encode(&MainNetwork),
+                    output_index,
                     pool: "sapling",
                     amount_zats: note.value().inner(),
                     is_outgoing: true,
@@ -108,7 +123,7 @@ fn decrypt_sapling(
                 continue;
             }
             // OVK → outgoing spend
-            if let Some((note, _, memo)) = try_output_recovery_with_ovk(
+            if let Some((note, payee, memo)) = try_output_recovery_with_ovk(
                 &domain,
                 &key.ovk,
                 output,
@@ -117,6 +132,8 @@ fn decrypt_sapling(
             ) {
                 found.push(DecryptedShieldedOutput {
                     recipient_address: key.recipient_address.clone(),
+                    payee_address: Address::from(payee).encode(&MainNetwork),
+                    output_index,
                     pool: "sapling",
                     amount_zats: note.value().inner(),
                     is_outgoing: true,
@@ -162,13 +179,17 @@ fn decrypt_orchard_pool<V: DomainVersion>(
 ) {
     let keys = orchard_keys(view_keys);
 
-    for action in bundle.actions().iter() {
+    for (output_index, action) in bundle.actions().iter().enumerate() {
         let domain = NoteEncryptionDomain::<V>::for_action(action);
         for key in &keys {
             // External IVK → incoming payment
-            if let Some((note, _, memo)) = try_note_decryption(&domain, &key.ivk_external, action) {
+            if let Some((note, payee, memo)) =
+                try_note_decryption(&domain, &key.ivk_external, action)
+            {
                 found.push(DecryptedShieldedOutput {
                     recipient_address: key.recipient_address.clone(),
+                    payee_address: orchard_payee_address(payee),
+                    output_index,
                     pool: pool_name,
                     amount_zats: note.value().inner(),
                     is_outgoing: false,
@@ -179,9 +200,13 @@ fn decrypt_orchard_pool<V: DomainVersion>(
                 continue;
             }
             // Internal IVK → change (stays in wallet, not sent out)
-            if let Some((note, _, memo)) = try_note_decryption(&domain, &key.ivk_internal, action) {
+            if let Some((note, payee, memo)) =
+                try_note_decryption(&domain, &key.ivk_internal, action)
+            {
                 found.push(DecryptedShieldedOutput {
                     recipient_address: key.recipient_address.clone(),
+                    payee_address: orchard_payee_address(payee),
+                    output_index,
                     pool: pool_name,
                     amount_zats: note.value().inner(),
                     is_outgoing: true,
@@ -192,7 +217,7 @@ fn decrypt_orchard_pool<V: DomainVersion>(
                 continue;
             }
             // OVK → outgoing spend
-            if let Some((note, _, memo)) = try_output_recovery_with_ovk(
+            if let Some((note, payee, memo)) = try_output_recovery_with_ovk(
                 &domain,
                 &key.ovk,
                 action,
@@ -201,6 +226,8 @@ fn decrypt_orchard_pool<V: DomainVersion>(
             ) {
                 found.push(DecryptedShieldedOutput {
                     recipient_address: key.recipient_address.clone(),
+                    payee_address: orchard_payee_address(payee),
+                    output_index,
                     pool: pool_name,
                     amount_zats: note.value().inner(),
                     is_outgoing: true,
@@ -227,6 +254,12 @@ fn orchard_keys(view_keys: &[Wallet]) -> Vec<OrchardKeys> {
             })
         })
         .collect()
+}
+
+fn orchard_payee_address(payee: orchard::Address) -> String {
+    UnifiedAddress::from_receivers(Some(payee), None, None, None, None)
+        .expect("an Orchard receiver is a valid Unified Address")
+        .encode(&MainNetwork)
 }
 
 // ── Helpers ────────────────────────────────────────────────────────────────
