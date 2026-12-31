@@ -1,5 +1,7 @@
 //! Turns zecd's transactions into rows of the reserve tables.
 
+use std::collections::HashMap;
+
 use serde::Serialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -9,6 +11,23 @@ use zecd::{
     network::ZNetwork,
     wallet::read::{TxOutputRecord, TxRecord},
 };
+
+/// Full addresses by each receiver they contain. The chain shows only the receiver that was paid.
+pub type AddressBook = HashMap<String, Vec<String>>;
+
+pub fn address_book(addresses: Vec<String>) -> AddressBook {
+    let mut book = AddressBook::new();
+    for full in addresses {
+        // Ironwood (4) pays the Orchard receiver (3).
+        for paid in [0, 2, 3]
+            .into_iter()
+            .filter_map(|pool| receiver(&full, pool))
+        {
+            book.entry(paid).or_default().push(full.clone());
+        }
+    }
+    book
+}
 
 /// One row, minus the wallet's own address. The field names are the column names.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -62,7 +81,7 @@ fn is_incoming(me: Uuid, to_account: Option<Uuid>, change: bool) -> bool {
 }
 
 /// The rows for one transaction as wallet `me` sees it: money in, money out, or both.
-pub fn from_zecd(me: Uuid, tx: &TxRecord, book: &[String]) -> Vec<Row> {
+pub fn from_zecd(me: Uuid, tx: &TxRecord, book: &AddressBook) -> Vec<Row> {
     let status = match tx.mined_height {
         Some(_) => "confirmed",
         None if tx.expired_unmined => "expired",
@@ -81,7 +100,7 @@ pub fn from_zecd(me: Uuid, tx: &TxRecord, book: &[String]) -> Vec<Row> {
         .collect()
 }
 
-fn split(outputs: Vec<Output>, book: &[String]) -> Vec<Row> {
+fn split(outputs: Vec<Output>, book: &AddressBook) -> Vec<Row> {
     let (incoming, outgoing): (Vec<_>, Vec<_>) = outputs.into_iter().partition(|o| o.incoming);
     [(false, incoming), (true, outgoing)]
         .into_iter()
@@ -94,7 +113,7 @@ fn split(outputs: Vec<Output>, book: &[String]) -> Vec<Row> {
 }
 
 /// Sums the payments of one direction. Change counts towards `pool` only.
-fn summarize(outputs: &[Output], book: &[String]) -> Row {
+fn summarize(outputs: &[Output], book: &AddressBook) -> Row {
     let mut pools: Vec<_> = outputs.iter().map(|o| pool_name(o.pool)).collect();
     pools.sort_unstable();
     pools.dedup();
@@ -114,17 +133,14 @@ fn summarize(outputs: &[Output], book: &[String]) -> Row {
     }
 }
 
-fn payment(o: &Output, book: &[String]) -> Value {
+fn payment(o: &Output, book: &AddressBook) -> Value {
     let payee = payee(o);
-    let aliases: Vec<_> = book
-        .iter()
-        .filter(|full| payee.is_some() && receiver(full, o.pool) == payee)
-        .collect();
+    let aliases = payee.as_ref().and_then(|payee| book.get(payee));
     json!({
         "pool": pool_name(o.pool),
         "output_index": o.index,
         "payee_address": payee,
-        "payee_aliases": aliases,
+        "payee_aliases": aliases.map_or(&[][..], Vec::as_slice),
         "amount_zats": o.amount,
         "memo": text_memo(o),
         "memo_hex": o.memo_bytes().map(|m| hex::encode(m.as_array())),
@@ -203,7 +219,7 @@ mod tests {
         for (a, b) in [(0, 1), (1, 0)] {
             let mut outputs = vec![change(a), payment(b, 42, b"Congratulations!")];
             outputs.sort_by_key(|o| o.index);
-            let row = summarize(&outputs, &[]);
+            let row = summarize(&outputs, &AddressBook::new());
             assert_eq!(row.amount_zats, 100);
             assert_eq!(row.memo.as_deref(), Some("Congratulations!"));
             let full = full_address(42).encode(&MainNetwork);
@@ -223,7 +239,7 @@ mod tests {
                 payment(1, 43, b"second"),
                 change(2),
             ],
-            &[],
+            &AddressBook::new(),
         );
         assert_eq!(row.amount_zats, 200);
         assert_eq!(row.payee_address, None);
@@ -235,7 +251,7 @@ mod tests {
 
     #[test]
     fn non_text_memo_is_kept_as_hex() {
-        let row = summarize(&[payment(0, 42, &[0xff, 1, 2, 3])], &[]);
+        let row = summarize(&[payment(0, 42, &[0xff, 1, 2, 3])], &AddressBook::new());
         assert_eq!(row.memo, None);
         let hex = row.payment_outputs[0]["memo_hex"].clone();
         let hex = hex.as_str().unwrap();
@@ -257,7 +273,7 @@ mod tests {
             incoming: true,
             ..payment(0, 1, b"note to self")
         };
-        let rows = split(vec![to_self, change(1)], &[]);
+        let rows = split(vec![to_self, change(1)], &AddressBook::new());
         assert_eq!(rows.len(), 2);
         assert_eq!((rows[0].is_outgoing, rows[0].amount_zats), (false, 100));
         assert_eq!((rows[1].is_outgoing, rows[1].amount_zats), (true, 0));
@@ -266,7 +282,8 @@ mod tests {
     #[test]
     fn address_book_matches_only_the_wallet_that_was_paid() {
         let full = full_address(42).encode(&MainNetwork);
-        let book = [full.clone(), full_address(43).encode(&MainNetwork)];
+        let other = full_address(43).encode(&MainNetwork);
+        let book = address_book(vec![full.clone(), other]);
         for pool in [2, 3, 4] {
             let mut paid = payment(0, 42, b"");
             // The chain shows only the receiver, not the full address.

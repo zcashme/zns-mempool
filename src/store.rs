@@ -1,26 +1,21 @@
-//! Reads the settings from Postgres and keeps the reserve tables up to date.
+//! Reads the viewing keys and address book from Postgres and keeps the reserve tables up to date.
 
 use anyhow::{Context, Result, ensure};
 use sqlx::PgPool;
 use zecd::{network::ZNetwork, wallet::shard::ShardMember};
 
-use crate::{rows::Row, wallets::Wallet};
+use crate::{
+    rows::{AddressBook, Row, address_book},
+    wallets::Wallet,
+};
 
 /// Sapling activation: no payment that zecd can find is older.
 const EARLIEST_BIRTHDAY: u32 = 419_200;
 
-#[derive(PartialEq)]
-pub struct Settings {
-    pub wallets: Vec<Wallet>,
-    /// Optional full addresses. The chain shows only the one receiver that was paid, so
-    /// consumers use these to recognize who it belongs to.
-    pub address_book: Vec<String>,
-}
-
-pub async fn load_settings(db: &PgPool) -> Result<Settings> {
+pub async fn load_view_keys(db: &PgPool) -> Result<Vec<Wallet>> {
     // Oldest first, so that adding each key rewinds zecd as little as possible.
     let keys: Vec<(String, String, String, Option<i64>)> = sqlx::query_as(
-        "select recipient_address, trim(view_key), reserve_table_name, birthday_height
+        "select recipient_address, view_key, reserve_table_name, birthday_height
          from public.zn_view_keys where is_active
          order by birthday_height nulls first, recipient_address",
     )
@@ -38,7 +33,7 @@ pub async fn load_settings(db: &PgPool) -> Result<Settings> {
         let birthday = birthday.and_then(|h| u32::try_from(h).ok()).unwrap_or(0);
         let key = ShardMember {
             name: format!("{i:03}-{table}"), // two wallets may share a table
-            ufvk,
+            ufvk: ufvk.trim().into(),
             birthday: birthday.max(EARLIEST_BIRTHDAY).into(),
         };
         key.decode_ufvk(ZNetwork::Main)?;
@@ -48,22 +43,22 @@ pub async fn load_settings(db: &PgPool) -> Result<Settings> {
             key,
         });
     }
+    Ok(wallets)
+}
 
-    let has_book: bool =
+/// Optional table of full addresses, so consumers can recognize who a payment went to.
+pub async fn load_address_book(db: &PgPool) -> Result<AddressBook> {
+    let exists: bool =
         sqlx::query_scalar("select to_regclass('public.zn_payment_addresses') is not null")
             .fetch_one(db)
             .await?;
-    let address_book = if has_book {
-        sqlx::query_scalar("select address from public.zn_payment_addresses order by 1")
-            .fetch_all(db)
-            .await?
-    } else {
-        Vec::new()
-    };
-    Ok(Settings {
-        wallets,
-        address_book,
-    })
+    if !exists {
+        return Ok(AddressBook::new());
+    }
+    let full = sqlx::query_scalar("select address from public.zn_payment_addresses order by 1")
+        .fetch_all(db)
+        .await?;
+    Ok(address_book(full))
 }
 
 pub async fn prepare_table(db: &PgPool, table: &str) -> Result<()> {
