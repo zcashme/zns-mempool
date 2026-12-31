@@ -1,304 +1,346 @@
+//! Reads the viewing keys from Postgres and keeps the reserve tables up to date.
+
 use std::collections::HashMap;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
 use sqlx::PgPool;
-use zcash_keys::address::Address;
 use zcash_keys::keys::UnifiedFullViewingKey;
 use zcash_protocol::consensus::MainNetwork;
 
-use crate::{decrypt::Wallet, scanner::DetectedOutput, scanner::Status};
+use crate::{
+    rows::{Row, Status, same_receiver},
+    wallets::Wallet,
+};
 
-pub async fn ensure_table_exists(db: &PgPool, reserve_table_name: &str) -> Result<()> {
-    if reserve_table_name.is_empty()
-        || reserve_table_name.len() > 63
-        || !reserve_table_name
-            .chars()
-            .all(|c| c.is_alphanumeric() || c == '_')
-    {
-        anyhow::bail!("invalid table name: {}", reserve_table_name);
-    }
+const BATCH: usize = 500;
 
-    sqlx::query(&format!(
-        r#"CREATE TABLE IF NOT EXISTS public."{tbl}" (
-            recipient_address text NOT NULL,
-            txid text NOT NULL,
-            pool text NOT NULL,
-            amount_zats bigint NOT NULL,
-            is_outgoing boolean NOT NULL DEFAULT false,
-            status text NOT NULL DEFAULT 'mempool',
-            blockheight bigint,
-            detected_at timestamptz NOT NULL DEFAULT now(),
-            memo text,
-            fee_zats bigint DEFAULT 0,
-            PRIMARY KEY (recipient_address, txid, is_outgoing)
-        )"#,
-        tbl = reserve_table_name,
-    ))
-    .execute(db)
-    .await?;
+/// The rows a table already holds for one wallet, by transaction and direction.
+pub type Saved = HashMap<(String, bool), Row>;
 
-    sqlx::query(&format!(
-        r#"ALTER TABLE public."{tbl}"
-            ADD COLUMN IF NOT EXISTS payee_address text,
-            ADD COLUMN IF NOT EXISTS payment_outputs jsonb"#,
-        tbl = reserve_table_name,
-    ))
-    .execute(db)
-    .await?;
-
-    sqlx::query(&format!(
-        r#"ALTER TABLE public."{tbl}" ADD COLUMN IF NOT EXISTS fee_zats bigint DEFAULT 0"#,
-        tbl = reserve_table_name,
-    ))
-    .execute(db)
-    .await?;
-
-    if let Err(e) = sqlx::query(&format!(
-        r#"ALTER PUBLICATION supabase_realtime ADD TABLE public."{tbl}""#,
-        tbl = reserve_table_name,
-    ))
-    .execute(db)
-    .await
-    {
-        tracing::warn!(%e, table = reserve_table_name, "failed to add table to supabase_realtime (may already be a member)");
-    }
-
-    Ok(())
-}
-
+/// The active viewing keys, oldest first so that adding each one rewinds zecd as little as possible.
 pub async fn load_view_keys(db: &PgPool) -> Result<Vec<Wallet>> {
-    let rows = sqlx::query!(
+    let rows: Vec<(String, String, String, Option<i64>)> = sqlx::query_as(
         "select recipient_address, view_key, reserve_table_name, birthday_height
-         from public.zn_view_keys
-         where is_active = true"
+         from public.zn_view_keys where is_active
+         order by birthday_height nulls first, recipient_address",
     )
     .fetch_all(db)
     .await
     .context("failed to load view keys")?;
-
-    let mut wallets = Vec::with_capacity(rows.len());
-    for row in rows {
-        let ufvk = UnifiedFullViewingKey::decode(&MainNetwork, &row.view_key).map_err(|e| {
-            anyhow::anyhow!(
-                "invalid view key for {recipient}: {e}",
-                recipient = row.recipient_address
-            )
-        })?;
-
-        ensure_table_exists(db, &row.reserve_table_name).await?;
-
-        wallets.push(Wallet {
-            recipient_address: row.recipient_address,
-            ufvk,
-            reserve_table_name: row.reserve_table_name,
-            birthday_height: row.birthday_height,
-        });
-    }
-    Ok(wallets)
+    rows.into_iter()
+        .map(|(recipient_address, view_key, table, birthday)| {
+            UnifiedFullViewingKey::decode(&MainNetwork, view_key.trim())
+                .map_err(|e| anyhow::anyhow!("invalid view key for {recipient_address}: {e}"))?;
+            // The name goes into SQL and into a file name.
+            if table.is_empty()
+                || table.len() > 63
+                || !table.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                bail!("invalid table name: {table}");
+            }
+            Ok(Wallet {
+                recipient_address,
+                view_key,
+                table,
+                birthday: birthday.and_then(|h| u32::try_from(h).ok()),
+            })
+        })
+        .collect()
 }
 
-/// Returns the maximum confirmed block height in the transactions table, if any.
-pub async fn max_confirmed_height(db: &PgPool, reserve_table_name: &str) -> Result<Option<i64>> {
-    let max_height: Option<i64> = sqlx::query_scalar(&format!(
-        "select max(blockheight) from public.{reserve_table_name} where status = '{}'",
-        Status::Confirmed.as_str()
-    ))
-    .fetch_one(db)
-    .await
-    .with_context(|| format!("failed to query max blockheight in {reserve_table_name}"))?;
-    Ok(max_height)
-}
-
-/// A deployment must revisit old summary rows even when they are outside the
-/// normal 100-block reorg window. NULL means never enriched; [] is valid when
-/// the transaction only contains change for this wallet.
-pub async fn earliest_unenriched_height(db: &PgPool, wallet: &Wallet) -> Result<Option<i64>> {
-    sqlx::query_scalar(&format!(
-        "select min(blockheight) from public.{} where recipient_address=$1
-         and status='confirmed' and blockheight>=0 and payment_outputs is null",
-        wallet.reserve_table_name
-    ))
-    .bind(&wallet.recipient_address)
-    .fetch_one(db)
-    .await
-    .context("failed to find historical outputs needing enrichment")
-}
-
-pub async fn write_outputs(db: &PgPool, outputs: &[DetectedOutput]) -> Result<()> {
-    if outputs.is_empty() {
-        return Ok(());
-    }
-
-    let recipient_addresses: Vec<String> = outputs
-        .iter()
-        .map(|output| output.recipient_address.clone())
-        .collect();
-    let routes: HashMap<String, String> = sqlx::query!(
-        "select recipient_address, reserve_table_name
-         from public.zn_view_keys
-         where recipient_address = any($1)",
-        &recipient_addresses,
-    )
-    .fetch_all(db)
-    .await
-    .context("failed to resolve output tables")?
-    .into_iter()
-    .map(|row| (row.recipient_address, row.reserve_table_name))
-    .collect();
-
-    // Optional address book lets consumers recognize a full Unified Address from
-    // its on-chain receiver. The other receivers cannot be recovered from a note.
-    let has_address_book: bool =
-        sqlx::query_scalar("select to_regclass('public.zn_payment_addresses') is not null")
-            .fetch_one(db)
-            .await?;
-    let addresses: Vec<String> = if has_address_book {
-        sqlx::query_scalar("select address from public.zn_payment_addresses")
-            .fetch_all(db)
-            .await?
-    } else {
-        Vec::new()
-    };
-    let addresses: Vec<_> = addresses
-        .into_iter()
-        .filter_map(|s| Address::decode(&MainNetwork, &s).map(|a| (s, a)))
-        .collect();
-
-    for output in outputs {
-        let reserve_table_name = routes.get(&output.recipient_address).context(format!(
-            "no reserve table configured for {}",
-            output.recipient_address
-        ))?;
-        let sql = format!(
-            "insert into public.{tbl} (
-                recipient_address, txid, pool, amount_zats,
-                is_outgoing, status, blockheight, detected_at, memo, fee_zats,
-                payee_address, payment_outputs
-             ) values ($1, $2, $3, $4, $5, $6, $7, now(), $8, $9, $10, $11::text::jsonb)
-             on conflict (recipient_address, txid, is_outgoing) do update
-             set status = case
-                    when excluded.status = 'confirmed' then 'confirmed'
-                    else {tbl}.status
-                 end,
-                 pool = excluded.pool,
-                 amount_zats = excluded.amount_zats,
-                 blockheight = coalesce(excluded.blockheight, {tbl}.blockheight),
-                 memo = coalesce(excluded.memo, {tbl}.memo),
-                 payee_address = excluded.payee_address,
-                 payment_outputs = excluded.payment_outputs,
-                 fee_zats = excluded.fee_zats",
-            tbl = reserve_table_name,
-        );
-        let memo = output.memo.as_ref().and_then(crate::scanner::text_memo);
-        let mut payment_outputs = output.payment_outputs.clone();
-        for payment in &mut payment_outputs {
-            let aliases: Vec<_> = payment["payee_address"]
-                .as_str()
-                .and_then(|s| Address::decode(&MainNetwork, s))
-                .map(|payee| {
-                    addresses
-                        .iter()
-                        .filter(|(_, a)| {
-                            same_receiver(&payee, a, payment["pool"].as_str().unwrap_or(""))
-                        })
-                        .map(|(s, _)| s.clone())
-                        .collect()
-                })
-                .unwrap_or_default();
-            payment["payee_aliases"] = serde_json::json!(aliases);
-        }
-
+pub async fn prepare_table(db: &PgPool, table: &str) -> Result<()> {
+    for sql in [
+        format!(
+            r#"create table if not exists public."{table}" (
+                recipient_address text not null,
+                txid text not null,
+                pool text not null,
+                amount_zats bigint not null,
+                is_outgoing boolean not null default false,
+                status text not null default 'mempool',
+                blockheight bigint,
+                detected_at timestamptz not null default now(),
+                memo text,
+                fee_zats bigint default 0,
+                payee_address text,
+                payment_outputs jsonb,
+                primary key (recipient_address, txid, is_outgoing)
+            )"#
+        ),
+        format!(
+            r#"alter table public."{table}"
+                add column if not exists fee_zats bigint default 0,
+                add column if not exists payee_address text,
+                add column if not exists payment_outputs jsonb"#
+        ),
+        // zecd only knows payments it saw itself, so it cannot expire older pending rows.
+        format!(
+            r#"update public."{table}" set status = 'expired'
+                where status = 'mempool' and detected_at < now() - interval '1 hour'"#
+        ),
+    ] {
         sqlx::query(&sql)
-            .bind(&output.recipient_address)
-            .bind(&output.txid)
-            .bind(&output.pool)
-            .bind(output.amount_zats)
-            .bind(output.is_outgoing)
-            .bind(output.status.as_str())
-            .bind(output.blockheight)
-            .bind(memo)
-            .bind(output.fee_zats)
-            .bind(&output.payee_address)
-            .bind(serde_json::to_string(&payment_outputs)?)
             .execute(db)
             .await
-            .with_context(|| format!("failed to write output {} {}", output.txid, output.pool))?;
+            .with_context(|| format!("failed to prepare {table}"))?;
+    }
+    if let Err(err) = sqlx::query(&format!(
+        r#"alter publication supabase_realtime add table public."{table}""#
+    ))
+    .execute(db)
+    .await
+    {
+        tracing::debug!(%err, table, "not added to supabase_realtime (it may already be a member)");
     }
     Ok(())
 }
 
-/// Compare only the receiver actually used by this payment, using the official
-/// address decoder. Matching labels, wallet identities, amounts or memos is unsafe.
-fn same_receiver(payee: &Address, candidate: &Address, pool: &str) -> bool {
-    match (pool, payee, candidate) {
-        ("orchard" | "ironwood", Address::Unified(a), Address::Unified(b)) => {
-            a.orchard().is_some() && a.orchard() == b.orchard()
-        }
-        ("sapling", Address::Sapling(a), Address::Sapling(b)) => a == b,
-        ("sapling", Address::Sapling(a), Address::Unified(b)) => b.sapling() == Some(a.as_ref()),
-        ("transparent", Address::Transparent(a), Address::Transparent(b)) => a == b,
-        ("transparent", Address::Transparent(a), Address::Unified(b)) => b.transparent() == Some(a),
-        _ => false,
-    }
+pub async fn load_saved(db: &PgPool, wallet: &Wallet) -> Result<Saved> {
+    // As JSON, so a table that does not have the newer columns yet still loads.
+    let rows: Vec<String> = sqlx::query_scalar(&format!(
+        r#"select to_jsonb(t)::text from public."{}" t where recipient_address = $1"#,
+        wallet.table
+    ))
+    .bind(&wallet.recipient_address)
+    .fetch_all(db)
+    .await
+    .with_context(|| format!("failed to read {}", wallet.table))?;
+    rows.iter()
+        .map(|json| {
+            let mut row: Row = serde_json::from_str(json)
+                .with_context(|| format!("unexpected row in {}", wallet.table))?;
+            // Aliases come from the address book, not from zecd, so they are not compared.
+            for payment in row.payment_outputs.iter_mut().flatten() {
+                if let Some(payment) = payment.as_object_mut() {
+                    payment.remove("payee_aliases");
+                }
+            }
+            Ok((key(&row), row))
+        })
+        .collect()
 }
 
-pub async fn expire_mempool(db: &PgPool, expiry_seconds: i64) -> Result<u64> {
-    let mut total = 0u64;
-    let reserve_table_names =
-        sqlx::query_scalar!("select distinct reserve_table_name from public.zn_view_keys")
-            .fetch_all(db)
-            .await
-            .context("failed to load reserve tables for mempool expiry")?;
+fn key(row: &Row) -> (String, bool) {
+    (row.txid.clone(), row.is_outgoing)
+}
 
-    for name in reserve_table_names {
-        let result = sqlx::query(&format!(
-            "update public.{name}
-             set status = '{}'
-             where status = '{}'
-               and detected_at < now() - make_interval(secs => $1)",
-            Status::Expired.as_str(),
-            Status::Mempool.as_str(),
-        ))
-        .bind(expiry_seconds)
-        .execute(db)
-        .await
-        .with_context(|| format!("failed to expire mempool in {name}"))?;
-        total += result.rows_affected();
+/// The rows that are ready and differ from what is saved. `complete_to` is the block up to which
+/// zecd has every memo and payee, or `None` while it is still scanning.
+pub fn changes(saved: &Saved, rows: Vec<Row>, complete_to: Option<u32>) -> Vec<Row> {
+    rows.into_iter()
+        .filter_map(|mut row| {
+            let old = saved.get(&key(&row));
+            let ready = match row.blockheight {
+                Some(height) => complete_to.is_some_and(|done| height <= done),
+                // While zecd rechecks blocks after a reorg, confirmed payments look unconfirmed.
+                None => {
+                    complete_to.is_some() || old.is_none_or(|old| old.status != Status::Confirmed)
+                }
+            };
+            if let Some(old) = old {
+                row.fee_zats = row.fee_zats.or(old.fee_zats);
+                row.memo = row.memo.or_else(|| old.memo.clone());
+            }
+            (ready && old != Some(&row)).then_some(row)
+        })
+        .collect()
+}
+
+pub fn remember(saved: &mut Saved, rows: Vec<Row>) {
+    saved.extend(rows.into_iter().map(|row| (key(&row), row)));
+}
+
+pub async fn write(db: &PgPool, wallet: &Wallet, rows: &[Row]) -> Result<()> {
+    let book = address_book(db).await?;
+    let sql = format!(
+        r#"insert into public."{0}" as t (
+            recipient_address, txid, is_outgoing, status, blockheight, pool,
+            amount_zats, fee_zats, memo, payee_address, payment_outputs
+        )
+        select $1, r.* from jsonb_to_recordset($2::text::jsonb) as r(
+            txid text, is_outgoing boolean, status text, blockheight bigint, pool text,
+            amount_zats bigint, fee_zats bigint, memo text, payee_address text,
+            payment_outputs jsonb
+        )
+        on conflict (recipient_address, txid, is_outgoing) do update set
+            status = excluded.status,
+            blockheight = excluded.blockheight,
+            pool = excluded.pool,
+            amount_zats = excluded.amount_zats,
+            fee_zats = coalesce(excluded.fee_zats, t.fee_zats),
+            memo = coalesce(excluded.memo, t.memo),
+            payee_address = excluded.payee_address,
+            payment_outputs = excluded.payment_outputs"#,
+        wallet.table
+    );
+    for batch in rows.chunks(BATCH) {
+        let mut batch = batch.to_vec();
+        for payment in batch
+            .iter_mut()
+            .flat_map(|r| r.payment_outputs.iter_mut().flatten())
+        {
+            payment["payee_aliases"] = json!(aliases(payment, &book));
+        }
+        sqlx::query(&sql)
+            .bind(&wallet.recipient_address)
+            .bind(serde_json::to_string(&batch)?)
+            .execute(db)
+            .await
+            .with_context(|| format!("failed to write to {}", wallet.table))?;
     }
-    Ok(total)
+    Ok(())
+}
+
+/// The optional address book lets consumers recognize a full Unified Address from the one
+/// receiver that the chain shows.
+async fn address_book(db: &PgPool) -> Result<Vec<String>> {
+    let exists: bool =
+        sqlx::query_scalar("select to_regclass('public.zn_payment_addresses') is not null")
+            .fetch_one(db)
+            .await?;
+    if !exists {
+        return Ok(Vec::new());
+    }
+    Ok(
+        sqlx::query_scalar("select address from public.zn_payment_addresses")
+            .fetch_all(db)
+            .await?,
+    )
+}
+
+fn aliases<'a>(payment: &Value, book: &'a [String]) -> Vec<&'a String> {
+    let (Some(payee), Some(pool)) = (payment["payee_address"].as_str(), payment["pool"].as_str())
+    else {
+        return Vec::new();
+    };
+    book.iter()
+        .filter(|address| same_receiver(payee, address, pool))
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zcash_keys::{
-        address::UnifiedAddress,
-        keys::{UnifiedAddressRequest, UnifiedSpendingKey},
-    };
-    use zip32::AccountId;
+
+    fn row(status: Status, blockheight: Option<u32>) -> Row {
+        Row {
+            txid: "tx".into(),
+            is_outgoing: false,
+            status,
+            blockheight,
+            pool: "ironwood".into(),
+            amount_zats: 100,
+            fee_zats: None,
+            memo: None,
+            payee_address: None,
+            payment_outputs: Some(vec![]),
+        }
+    }
+
+    fn saved(row: Row) -> Saved {
+        let mut saved = Saved::new();
+        remember(&mut saved, vec![row]);
+        saved
+    }
 
     #[test]
-    fn matches_receiver_in_full_unified_address_and_rejects_other_wallets() {
-        let make = |seed| {
-            UnifiedSpendingKey::from_seed(&MainNetwork, &[seed; 32], AccountId::ZERO)
-                .unwrap()
-                .to_unified_full_viewing_key()
-                .default_address(UnifiedAddressRequest::AllAvailableKeys)
-                .unwrap()
-                .0
+    fn new_payment_is_saved_at_once_and_confirmed_when_complete() {
+        let pending = row(Status::Mempool, None);
+        let mined = row(Status::Confirmed, Some(10));
+        assert_eq!(changes(&Saved::new(), vec![pending.clone()], None).len(), 1);
+
+        let saved = saved(pending);
+        assert!(changes(&saved, vec![mined.clone()], None).is_empty());
+        assert!(changes(&saved, vec![mined.clone()], Some(9)).is_empty());
+        assert_eq!(changes(&saved, vec![mined], Some(10)).len(), 1);
+    }
+
+    #[test]
+    fn reorg_unconfirms_a_payment_only_after_the_recheck() {
+        let saved = saved(row(Status::Confirmed, Some(10)));
+        let pending = row(Status::Mempool, None);
+        assert!(changes(&saved, vec![pending.clone()], None).is_empty());
+        assert_eq!(changes(&saved, vec![pending], Some(12)).len(), 1);
+    }
+
+    #[test]
+    fn unchanged_rows_are_skipped_and_an_old_fee_survives() {
+        let mut old = row(Status::Confirmed, Some(10));
+        old.fee_zats = Some(10_000);
+        let saved = saved(old);
+        assert!(changes(&saved, vec![row(Status::Confirmed, Some(10))], Some(10)).is_empty());
+    }
+
+    #[test]
+    fn rows_from_before_payee_columns_are_filled_in() {
+        let mut old = row(Status::Confirmed, Some(10));
+        old.payment_outputs = None;
+        let new = row(Status::Confirmed, Some(10));
+        assert_eq!(changes(&saved(old), vec![new], Some(10)).len(), 1);
+    }
+
+    #[test]
+    fn table_rows_load_with_or_without_the_newer_columns() {
+        let old = r#"{"txid":"tx","is_outgoing":false,"status":"confirmed","blockheight":10,
+            "pool":"ironwood","amount_zats":100,"fee_zats":0,"memo":null,"detected_at":"x"}"#;
+        let row: Row = serde_json::from_str(old).unwrap();
+        assert_eq!(row.payment_outputs, None);
+        assert_eq!(serde_json::to_value(&row).unwrap()["status"], "confirmed");
+    }
+
+    /// Run with a throwaway database:
+    /// `TEST_DATABASE_URL=postgres://... cargo test -- --ignored`
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn rows_survive_a_round_trip_through_postgres() {
+        let url = std::env::var("TEST_DATABASE_URL").unwrap();
+        let db = PgPool::connect(&url).await.unwrap();
+        let table = "zns_mempool_test";
+        let exec = async |sql: &str| sqlx::query(sql).execute(&db).await.unwrap();
+        exec("drop table if exists zns_mempool_test").await;
+        // A table from before the payee columns, with one stale and one confirmed row.
+        exec(
+            "create table zns_mempool_test (recipient_address text, txid text, pool text,
+             amount_zats bigint, is_outgoing boolean, status text, blockheight bigint,
+             detected_at timestamptz default now(), memo text,
+             primary key (recipient_address, txid, is_outgoing))",
+        )
+        .await;
+        exec(
+            "insert into zns_mempool_test values
+             ('me', 'stale', 'ironwood', 1, false, 'mempool', null, now() - interval '1 day', null),
+             ('me', 'tx', 'ironwood', 100, false, 'confirmed', 10, now(), 'hello')",
+        )
+        .await;
+        let wallet = Wallet {
+            recipient_address: "me".into(),
+            view_key: String::new(),
+            table: table.into(),
+            birthday: None,
         };
-        let full = make(42);
-        let other = Address::from(make(43));
-        let receiver = Address::from(
-            UnifiedAddress::from_receivers(full.orchard().cloned(), None, None, None, None)
-                .unwrap(),
-        );
-        let full = Address::from(full);
-        assert_ne!(receiver.encode(&MainNetwork), full.encode(&MainNetwork));
-        for pool in ["orchard", "ironwood"] {
-            assert!(same_receiver(&receiver, &full, pool));
-            assert!(!same_receiver(&receiver, &other, pool));
-        }
-        assert!(!same_receiver(&receiver, &full, "sapling"));
+        assert_eq!(load_saved(&db, &wallet).await.unwrap().len(), 2);
+
+        prepare_table(&db, table).await.unwrap();
+        prepare_table(&db, table).await.unwrap();
+        let mut saved = load_saved(&db, &wallet).await.unwrap();
+        assert_eq!(saved[&("stale".into(), false)].status, Status::Expired);
+
+        let mut new = row(Status::Confirmed, Some(10));
+        new.payment_outputs = Some(vec![json!({"pool": "ironwood", "memo": "h\"i"})]);
+        let mut pending = row(Status::Mempool, None);
+        pending.txid = "pending".into();
+        let rows = vec![new, pending];
+        let changed = changes(&saved, rows.clone(), Some(10));
+        assert_eq!(changed.len(), 2);
+        write(&db, &wallet, &changed).await.unwrap();
+        remember(&mut saved, changed);
+
+        // What was written loads back the same, so a restart has nothing to write.
+        let loaded = load_saved(&db, &wallet).await.unwrap();
+        assert_eq!(loaded[&("tx".into(), false)].memo.as_deref(), Some("hello"));
+        assert!(changes(&loaded, rows, Some(10)).is_empty());
+        assert_eq!(loaded.len(), 3);
+        exec("drop table zns_mempool_test").await;
     }
 }

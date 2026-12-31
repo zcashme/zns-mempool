@@ -27,17 +27,10 @@ primary key)` address book. The scanner decodes these with `zcash_keys` and adds
 receiver in that payment's pool. Matching must use exact amount plus recovered
 receiver or one of these verified aliases, never amount or memo alone.
 
-Deploy the updated scanner. Startup automatically finds confirmed rows whose
-`payment_outputs` is still NULL and resumes from the earliest affected block,
-even outside the normal 100-block reorg window. An enriched empty array is valid
-and does not trigger backfill. Startup logs `payment_output_schema=1` and announces
-the automatic historical rescan. Historical rows are upserted without deletion.
-`RESCAN_FROM_HEIGHT` remains an optional override for a wider manual rescan;
-remove that override after use.
-Adding columns alone does not backfill old records; do not infer destinations
-or memos from prize amounts.
+Older rows are filled in automatically: on its first run zecd reads each wallet's
+whole history, and every row that differs is updated. Rows are never deleted.
 
-The scanner is stateless. All configuration and all detected outputs live in Supabase/Postgres. There is no local cursor, no local wallet, and no SQLite store.
+All configuration and all detected outputs live in Supabase/Postgres. zecd keeps the viewing keys and its scan progress in `DATA_DIR`; that folder can be deleted at any time and is rebuilt by a rescan.
 
 ## Design
 
@@ -154,13 +147,14 @@ create index idx_<table_name_you_choose>_blockheight
 |--------|---------|
 | `recipient_address` | Foreign key to `zn_view_keys`. Every row in this table has the same value. |
 | `txid` | Transaction id, hex-encoded. |
-| `pool` | Shielded pool(s) involved: `sapling`, `orchard`, `ironwood`, `transparent`, or `+`-joined for multi-pool (e.g. `orchard+sapling`). |
+| `pool` | Shielded pool(s) involved: `sapling`, `orchard`, `ironwood`, `transparent`, or `+`-joined for multi-pool (e.g. `orchard+sapling`). Payments *to* a transparent address of a watched wallet are not detected. |
 | `amount_zats` | Total amount in integer zatoshis, summed across all outputs in this direction. |
 | `is_outgoing` | `false` = incoming payment (external IVK). `true` = outgoing spend or change (OVK / internal IVK). |
 | `status` | `mempool`, `confirmed`, or `expired`. |
 | `blockheight` | Block height where this output was mined. Null for mempool outputs. |
 | `detected_at` | When the scanner's own full node first saw the transaction. |
 | `memo` | Decoded payment memo, if any. |
+| `fee_zats` | Transaction fee. Usually null for incoming payments: zecd reports it only for transactions a watched wallet sent. |
 
 Primary key identity: one transaction can have both incoming and outgoing sides for the same account, so `(recipient_address, txid, is_outgoing)` is the smallest unique key. Multiple outputs in the same direction (including across pools) are aggregated into a single row.
 
@@ -187,49 +181,26 @@ For each returned row, the scanner inserts into `reserve_table_name` with the sa
 
 ## Resume logic
 
-No separate cursor table. The scanner derives its resume height from the reserve table itself:
-
-```sql
-select coalesce(max(blockheight) - 100, birthday_height, initial_height)
-from public.<table_name_you_choose>
-where status = 'confirmed';
-```
-
-- Start from `max(blockheight) - 100` to handle short reorganizations without a stored block hash.
-- If the table is empty, fall back to `birthday_height`.
-- If `birthday_height` is null, fall back to the daemon's `initial_height` config.
-
-Worst case: the reserve table is truncated or missing and the scanner rescans from `birthday_height`. That is slower but still correct.
+zecd saves its progress in `DATA_DIR`, so a restart continues where it stopped.
+A confirmed payment is written once zecd has its memo and payee. If a reorg drops
+its block, the row goes back to `mempool`; if it is never mined, it becomes
+`expired` at its real expiry height.
 
 ---
 
-## Key refresh via LISTEN/NOTIFY
+## Key refresh
 
-The scanner does not poll for config changes. Instead it listens on a Postgres NOTIFY channel. Add this trigger to `zn_view_keys` so the scanner refreshes instantly when you insert, update, or delete a row:
+The active keys are read again every 30 seconds. When a key is added, removed or
+changed, or its `birthday_height` changes, zecd's database is rebuilt from the
+oldest birthday. Existing rows stay; new payments are late until the rescan ends.
 
-```sql
-create or replace function notify_zn_view_keys_changed()
-returns trigger as $$
-begin
-    perform pg_notify('zn_view_keys_changed', '');
-    return null;
-end;
-$$ language plpgsql;
-
-create trigger zn_view_keys_changed
-after insert or update or delete
-on public.zn_view_keys
-for each statement execute function notify_zn_view_keys_changed();
-```
+The old `zn_view_keys_changed` trigger is no longer used and can be dropped.
 
 ---
 
 ## What the scanner does not store
 
-- No wallet state.
-- No spend authority.
+- No spend authority: viewing keys cannot spend.
 - No parsed claim or memo interpretation.
-- No local SQLite, local files, or Kubernetes volumes beyond the binary.
-- No separate cursor table.
 
-The scanner only writes detected outputs and updates `zn_view_keys.updated_at` when config changes are observed.
+The scanner only writes to the reserve tables. It never changes `zn_view_keys`.
