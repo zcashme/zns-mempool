@@ -34,14 +34,6 @@ zecd's database, so keep it private. Losing it only costs a rescan.
 To try it without touching the real tables, point `DATABASE_URL` at an empty Postgres that has
 a copy of `zn_view_keys`, then compare the tables.
 
-## Test
-
-`cargo test` skips the Postgres test. To include it, use a throwaway database:
-
-```sh
-TEST_DATABASE_URL=postgres://... cargo test -- --include-ignored
-```
-
 ## Docker build
 
 For an x86-64 Linux server, including from an Apple Silicon Mac:

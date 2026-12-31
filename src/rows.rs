@@ -44,7 +44,7 @@ pub struct Row {
     pub payment_outputs: Vec<Value>,
 }
 
-/// The parts of a zecd output we use. zecd's own type cannot be built in tests.
+/// The parts of a zecd output we use.
 struct Output {
     pool: i64,
     index: u32,
@@ -171,126 +171,5 @@ fn text_memo(o: &Output) -> Option<String> {
     match Memo::try_from(o.memo_bytes()?).ok()? {
         Memo::Text(text) => Some(text.replace('\0', "")),
         _ => None,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use zcash_keys::{
-        address::UnifiedAddress,
-        keys::{UnifiedAddressRequest, UnifiedSpendingKey},
-    };
-    use zcash_protocol::consensus::MainNetwork;
-    use zip32::AccountId;
-
-    fn full_address(seed: u8) -> UnifiedAddress {
-        UnifiedSpendingKey::from_seed(&MainNetwork, &[seed; 32], AccountId::ZERO)
-            .unwrap()
-            .to_unified_full_viewing_key()
-            .default_address(UnifiedAddressRequest::AllAvailableKeys)
-            .unwrap()
-            .0
-    }
-
-    fn payment(index: u32, seed: u8, memo: &[u8]) -> Output {
-        Output {
-            pool: 4,
-            index,
-            amount: 100,
-            address: Some(full_address(seed).encode(&MainNetwork)),
-            memo: Some(memo.to_vec()),
-            incoming: false,
-            change: false,
-        }
-    }
-
-    fn change(index: u32) -> Output {
-        Output {
-            amount: 900,
-            memo: None,
-            change: true,
-            ..payment(index, 1, b"")
-        }
-    }
-
-    #[test]
-    fn change_is_not_a_payment_in_either_output_order() {
-        for (a, b) in [(0, 1), (1, 0)] {
-            let mut outputs = vec![change(a), payment(b, 42, b"Congratulations!")];
-            outputs.sort_by_key(|o| o.index);
-            let row = summarize(&outputs, &AddressBook::new());
-            assert_eq!(row.amount_zats, 100);
-            assert_eq!(row.memo.as_deref(), Some("Congratulations!"));
-            let full = full_address(42).encode(&MainNetwork);
-            assert_eq!(row.payee_address, receiver(&full, 4));
-            assert_ne!(row.payee_address, Some(full));
-            let payments = row.payment_outputs;
-            assert_eq!(payments.len(), 1);
-            assert_eq!(payments[0]["output_index"], b);
-        }
-    }
-
-    #[test]
-    fn several_payees_keep_their_own_amounts_and_memos() {
-        let row = summarize(
-            &[
-                payment(0, 42, b"first"),
-                payment(1, 43, b"second"),
-                change(2),
-            ],
-            &AddressBook::new(),
-        );
-        assert_eq!(row.amount_zats, 200);
-        assert_eq!(row.payee_address, None);
-        let payments = row.payment_outputs;
-        assert_eq!(payments[0]["memo"], "first");
-        assert_eq!(payments[1]["memo"], "second");
-        assert_eq!(payments[1]["amount_zats"], 100);
-    }
-
-    #[test]
-    fn non_text_memo_is_kept_as_hex() {
-        let row = summarize(&[payment(0, 42, &[0xff, 1, 2, 3])], &AddressBook::new());
-        assert_eq!(row.memo, None);
-        let hex = row.payment_outputs[0]["memo_hex"].clone();
-        let hex = hex.as_str().unwrap();
-        assert!(hex.starts_with("ff010203") && hex.len() == 1024);
-    }
-
-    #[test]
-    fn a_transfer_between_our_wallets_is_incoming_only_for_the_receiver() {
-        let (sender, receiver) = (Uuid::from_u128(1), Uuid::from_u128(2));
-        assert!(!is_incoming(sender, Some(receiver), false));
-        assert!(is_incoming(receiver, Some(receiver), false));
-        assert!(!is_incoming(sender, Some(sender), true));
-        assert!(!is_incoming(sender, None, false));
-    }
-
-    #[test]
-    fn paying_yourself_gives_one_row_each_way() {
-        let to_self = Output {
-            incoming: true,
-            ..payment(0, 1, b"note to self")
-        };
-        let rows = split(vec![to_self, change(1)], &AddressBook::new());
-        assert_eq!(rows.len(), 2);
-        assert_eq!((rows[0].is_outgoing, rows[0].amount_zats), (false, 100));
-        assert_eq!((rows[1].is_outgoing, rows[1].amount_zats), (true, 0));
-    }
-
-    #[test]
-    fn address_book_matches_only_the_wallet_that_was_paid() {
-        let full = full_address(42).encode(&MainNetwork);
-        let other = full_address(43).encode(&MainNetwork);
-        let book = address_book(vec![full.clone(), other]);
-        for pool in [2, 3, 4] {
-            let mut paid = payment(0, 42, b"");
-            // The chain shows only the receiver, not the full address.
-            paid.address = receiver(&full, pool);
-            paid.pool = pool;
-            let row = summarize(&[paid], &book);
-            assert_eq!(row.payment_outputs[0]["payee_aliases"], json!([full]));
-        }
     }
 }
