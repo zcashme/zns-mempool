@@ -6,29 +6,20 @@ mod wallets;
 
 use std::{path::PathBuf, time::Duration};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use sqlx::PgPool;
-use tokio::{
-    signal::unix::{SignalKind, signal},
-    time::{self, Instant},
-};
-use tracing::{error, info, warn};
+use tokio::signal::unix::{SignalKind, signal};
+use tracing::{error, info};
 use zecd::{
     node::{Node, NodeBuilder},
-    wallet::read::{TxQuery, query_transactions},
+    wallet::read::list_transactions,
 };
 
-use crate::{store::Saved, wallets::Wallet};
+use crate::{rows::Row, store::Settings};
 
+/// How often payments are copied, and after how many copies the settings are read again.
 const POLL: Duration = Duration::from_secs(2);
-const KEY_CHECK: Duration = Duration::from_secs(30);
-
-struct Settings {
-    node_rpc_url: String,
-    data_dir: PathBuf,
-    /// Log what would change in Postgres instead of writing it.
-    dry_run: bool,
-}
+const POLLS_PER_SETTINGS_CHECK: usize = 15;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -36,139 +27,91 @@ async fn main() -> Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
     let env = |name| std::env::var(name).with_context(|| format!("{name} is required"));
-    let settings = Settings {
-        node_rpc_url: env("NODE_RPC_URL")?,
-        data_dir: env("DATA_DIR")?.into(),
-        dry_run: match std::env::var("DRY_RUN").as_deref() {
-            Err(_) | Ok("" | "0" | "false") => false,
-            Ok("1" | "true") => true,
-            Ok(other) => bail!("DRY_RUN must be true or false, not {other}"),
-        },
-    };
+    let node_rpc_url = env("NODE_RPC_URL")?.parse()?;
+    let data_dir = PathBuf::from(env("DATA_DIR")?);
     let db = PgPool::connect(&env("DATABASE_URL")?)
         .await
         .context("failed to connect to Postgres")?;
 
     let mut terminate = signal(SignalKind::terminate())?;
-    let mut wallets = store::load_view_keys(&db).await?;
+    let mut settings = store::load_settings(&db).await?;
     loop {
-        info!(
-            wallets = wallets.len(),
-            dry_run = settings.dry_run,
-            "starting"
+        ensure!(
+            !settings.wallets.is_empty(),
+            "zn_view_keys has no active keys"
         );
-        let node = start_zecd(&settings, &wallets).await?;
-        let next = tokio::select! {
-            result = sync_to_postgres(&settings, node.as_ref(), &db, &wallets) => result.map(Some),
+        info!(wallets = settings.wallets.len(), "starting");
+        let config = wallets::prepare(&data_dir, &node_rpc_url, &settings.wallets)?;
+        let node = NodeBuilder::new(config)
+            .start()
+            .await
+            .context("zecd did not start")?;
+        let changed = tokio::select! {
+            result = copy_payments(&node, &db, &settings) => result.map(Some),
             _ = terminate.recv() => Ok(None),
-            _ = tokio::signal::ctrl_c() => Ok(None),
         };
         // Always stop zecd cleanly, so its database is closed before we exit or restart it.
-        if let Some(node) = node {
-            node.shutdown().await;
-        }
-        match next? {
-            Some(changed) => wallets = changed,
+        node.shutdown().await;
+        match changed? {
+            Some(new) => settings = new,
             None => return Ok(()),
         }
     }
 }
 
-async fn start_zecd(settings: &Settings, wallets: &[Wallet]) -> Result<Option<Node>> {
-    if wallets.is_empty() {
-        warn!("zn_view_keys has no active keys");
-        return Ok(None);
+/// Copies new and changed payments until the settings change, then returns the new settings.
+async fn copy_payments(node: &Node, db: &PgPool, settings: &Settings) -> Result<Settings> {
+    for wallet in &settings.wallets {
+        store::prepare_table(db, &wallet.table).await?;
     }
-    let config = wallets::prepare(&settings.data_dir, &settings.node_rpc_url, wallets)?;
-    let node = NodeBuilder::new(config)
-        .start()
-        .await
-        .context("zecd did not start")?;
-    Ok(Some(node))
-}
-
-/// Copies changes until the viewing keys change, then returns the new keys.
-async fn sync_to_postgres(
-    settings: &Settings,
-    node: Option<&Node>,
-    db: &PgPool,
-    wallets: &[Wallet],
-) -> Result<Vec<Wallet>> {
-    let mut tables = Vec::new();
-    for wallet in wallets {
-        if !settings.dry_run {
-            store::prepare_table(db, &wallet.table).await?;
-        }
-        tables.push(store::load_saved(db, wallet).await?);
-    }
-
-    let mut keys_checked = Instant::now();
+    let mut copied: Vec<Vec<Row>> = vec![Vec::new(); settings.wallets.len()];
     loop {
-        if let Some(node) = node {
-            for (i, (wallet, saved)) in wallets.iter().zip(&mut tables).enumerate() {
-                let name = wallets::zecd_name(i, wallet);
-                sync_wallet(settings, node, db, wallet, &name, saved).await?;
+        for _ in 0..POLLS_PER_SETTINGS_CHECK {
+            for (wallet, copied) in settings.wallets.iter().zip(&mut copied) {
+                let (rows, complete) = read_wallet(node, &wallet.key.name, &settings.address_book)
+                    .await
+                    .with_context(|| format!("failed to read {}", wallet.table))?;
+                let new: Vec<_> = rows.iter().filter(|row| !copied.contains(row)).collect();
+                match store::write(db, wallet, &new, complete).await {
+                    Ok(0) => {}
+                    Ok(saved) => info!(table = wallet.table, saved),
+                    Err(err) => {
+                        error!("will retry: {err:#}");
+                        continue;
+                    }
+                }
+                if complete {
+                    *copied = rows;
+                }
             }
+            tokio::time::sleep(POLL).await;
         }
-        if keys_checked.elapsed() >= KEY_CHECK {
-            keys_checked = Instant::now();
-            match store::load_view_keys(db).await {
-                Ok(current) if current != wallets => return Ok(current),
-                Ok(_) => {}
-                Err(err) => error!("keeping the current keys: {err:#}"),
-            }
+        match store::load_settings(db).await {
+            Ok(current) if current != *settings => return Ok(current),
+            Ok(_) => {}
+            Err(err) => error!("keeping the current settings: {err:#}"),
         }
-        time::sleep(POLL).await;
     }
 }
 
-async fn sync_wallet(
-    settings: &Settings,
-    node: &Node,
-    db: &PgPool,
-    wallet: &Wallet,
-    name: &str,
-    saved: &mut Saved,
-) -> Result<()> {
-    let rpc = |what| move |e: zecd::error::RpcError| anyhow!("{what}: {}", e.message);
+/// The rows zecd has every memo and payee for, and whether it has finished scanning.
+async fn read_wallet(node: &Node, name: &str, book: &[String]) -> Result<(Vec<Row>, bool)> {
     // Read before the transactions, so it never promises more than they show.
-    let info = node
-        .wallet(Some(name))
-        .get_wallet_info()
-        .await
-        .with_context(|| format!("zecd has no status for {}", wallet.table))?;
+    let info = node.wallet(Some(name)).get_wallet_info().await?;
     if let Some(reason) = info.import_error {
-        bail!("zecd refused the key for {}: {reason}", wallet.table);
+        bail!("zecd refused the key: {reason}");
     }
-    let location = node.wallet_location(Some(name)).map_err(rpc("no wallet"))?;
-    let Some(account) = location.account else {
-        return Ok(()); // zecd has not added this key yet
+    let at = node
+        .wallet_location(Some(name))
+        .map_err(|e| anyhow!("{}", e.message))?;
+    let Some(me) = at.account else {
+        return Ok((Vec::new(), false)); // zecd has not added this key yet
     };
-    let me = account.expose_uuid();
-    let transactions = tokio::task::block_in_place(|| {
-        query_transactions(&location.engine_dir, location.scope, &TxQuery::default())
-    })?;
+    let transactions = tokio::task::block_in_place(|| list_transactions(&at.engine_dir, at.scope))?;
     let rows = transactions
         .iter()
-        .flat_map(|tx| rows::from_zecd(me, tx))
+        .filter(|tx| tx.mined_height <= info.enhanced_through.or(Some(0)))
+        .flat_map(|tx| rows::from_zecd(me.expose_uuid(), tx, book))
         .collect();
-    let changes = store::changes(saved, rows, info.enhanced_through);
-    if changes.is_empty() {
-        return Ok(());
-    }
-
-    if settings.dry_run {
-        for row in &changes {
-            let old = saved.get(&(row.txid.clone(), row.is_outgoing));
-            info!(table = wallet.table, txid = row.txid, outgoing = row.is_outgoing,
-                differs = ?row.differs_from(old), "dry run: would write");
-        }
-    } else if let Err(err) = store::write(db, wallet, &changes).await {
-        warn!("will retry: {err:#}");
-        return Ok(());
-    } else {
-        info!(table = wallet.table, rows = changes.len(), "saved");
-    }
-    store::remember(saved, changes);
-    Ok(())
+    Ok((rows, info.enhanced_through.is_some()))
 }

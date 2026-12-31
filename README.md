@@ -31,7 +31,16 @@ Only shielded payments are detected.
 Settings are in [.env.example](.env.example). `DATA_DIR` holds the viewing keys and
 zecd's database, so keep it private. Losing it only costs a rescan.
 
-`DRY_RUN=true` logs which rows and columns would change, and writes nothing to Postgres.
+To try it without touching the real tables, point `DATABASE_URL` at an empty Postgres that has
+a copy of `zn_view_keys`, then compare the tables.
+
+## Test
+
+`cargo test` skips the Postgres test. To include it, use a throwaway database:
+
+```sh
+TEST_DATABASE_URL=postgres://... cargo test -- --include-ignored
+```
 
 ## Docker build
 
