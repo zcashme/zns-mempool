@@ -3576,6 +3576,7 @@ dependencies = [
  "jsonrpsee",
  "orchard",
  "sapling-crypto",
+ "serde_json",
  "sqlx",
  "tokio",
  "tonic",

@@ -96,6 +96,13 @@ async fn sync(db: &PgPool, wallets: &[Wallet], chain: &Chain) -> Result<u32> {
         };
         min_resume = min_resume.min(resume);
     }
+    if let Ok(height) = std::env::var("RESCAN_FROM_HEIGHT") {
+        min_resume = min_resume.min(
+            height
+                .parse()
+                .context("RESCAN_FROM_HEIGHT must be a block height")?,
+        );
+    }
 
     let mut height = min_resume;
     loop {

@@ -1,5 +1,38 @@
 # Scanner schema
 
+## Payment destination and memo enrichment
+
+The scanner adds nullable `payee_address text` and `payment_outputs jsonb`
+columns to every configured reserve table. `recipient_address` remains the
+watched wallet identity; it is **not** the outgoing destination.
+
+`payee_address` contains the recovered receiver's canonical address when there
+is one distinct non-change destination. It is null for multiple destinations
+or an old row that has not yet been rescanned. A shielded output reveals the
+receiver used, not the other receivers in the sender's original Unified Address.
+
+`payment_outputs` preserves every non-change output with `pool`, `output_index`,
+`payee_address`, `amount_zats`, decoded `memo`, and lossless 512-byte `memo_hex`.
+The identity of one payment is `(recipient_address, txid, pool, output_index)`.
+Amounts in the existing summary row still sum the non-change outputs. Fees are
+transaction-level and must not be summed across individual payments.
+
+The summary memo is the first **text memo from a non-change payment**. Change
+memos never replace it. All individual memos remain available in
+`payment_outputs`, including non-text memos via `memo_hex`.
+
+Consumers may create a server-only `public.zn_payment_addresses(address text
+primary key)` address book. The scanner decodes these with `zcash_keys` and adds
+`payee_aliases` to each payment containing the book addresses with the same
+receiver in that payment's pool. Matching must use exact amount plus recovered
+receiver or one of these verified aliases, never amount or memo alone.
+
+Deploy the updated scanner and set `RESCAN_FROM_HEIGHT` to the earliest affected
+block (for the buildathon wallet, `3732719`). Startup upserts historical rows
+without deleting transaction history. Remove the override after the rescan.
+Adding columns alone does not backfill old records; do not infer destinations
+or memos from prize amounts.
+
 The scanner is stateless. All configuration and all detected outputs live in Supabase/Postgres. There is no local cursor, no local wallet, and no SQLite store.
 
 ## Design
